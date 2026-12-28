@@ -1390,7 +1390,9 @@ void Dynamixel::run()
 
 		// 토크 자동 관리: 250 ms 마다 서보 1개씩 돌아가며 점검 (서보당 1초 주기)
 		if (now >= _next_health_check_time) {
-			checkServoHealth(_health_check_index, now);
+			// now(루프 시작 시각)가 아니라 지금 시각을 넘긴다. 바로 위에서 명령을 쓰면
+			// _last_goal_time 이 now 보다 늦어져 "최근 명령 있음" 판정이 항상 실패하기 때문.
+			checkServoHealth(_health_check_index, hrt_absolute_time());
 			_health_check_index = (_health_check_index + 1) % _active_servo_count;
 			_next_health_check_time = now + HEALTH_CHECK_INTERVAL_US;
 		}
