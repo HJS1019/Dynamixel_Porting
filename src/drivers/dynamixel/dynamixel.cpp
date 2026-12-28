@@ -131,11 +131,18 @@ bool Dynamixel::init()
 // 서보 1개를 점검하는 순서
 //   ① Torque Enable(64) 읽기  → 응답이 오는지 + 토크가 켜져 있는지 동시에 확인
 //   ② 토크가 꺼져 있으면 Operating Mode(11) 가 3(위치 제어)인지 확인
-//   ③ Goal Position 을 먼저 써 둔다 (토크를 켜는 순간 이 위치로 가기 때문)
+//   ③ Torque Enable = 1
+//   ④ Goal Position 쓰기 (반드시 토크를 켠 "뒤"에 쓴다)
 //        - 평소: 중립(0 rad → DXL_Sn_ZERO, 기본 2048)
 //        - 최근 100 ms 안에 보낸 명령이 있으면(=비행 중 서보가 리셋된 경우) 그 위치
-//   ④ Torque Enable = 1
-//   ⑤ 다시 읽어서 1 인지 확인 → Ready
+//   ⑤ 토크 = 1, Goal Position = ④ 의 값 인지 다시 읽어 확인 → Ready
+//        확인에 실패하면 토크를 다시 꺼서, 다음 점검 때 ③부터 처음부터 다시 한다.
+//
+// 순서 주의 (2026-11 XL330 벤치 시험에서 확인):
+//   토크가 꺼진 상태에서 Goal Position 을 먼저 써 두고 토크를 켜면, 서보는 그 값으로 가지 않고
+//   "토크를 켠 순간의 현재 위치"를 그대로 붙잡았다 (Goal=2048 써 둠 → 토크 ON → 2828 에서 정지).
+//   토크를 켜는 순간 서보가 목표 위치를 현재 위치로 바꾸는 것으로 보인다.
+//   라떼판다 dynamixel_fix 도 "토크 ON → 목표 위치" 순서였다.
 //
 // 이 함수는 run() 태스크에서만 호출된다 (UART fd 소유 태스크).
 
@@ -167,6 +174,7 @@ void Dynamixel::checkServoHealth(unsigned servo_index, hrt_abstime now)
 		}
 
 		if (_health_fail_count[servo_index] >= HEALTH_FAIL_LIMIT) {
+			setConnected(id, false);
 			setServoHealth(servo_index, ServoHealth::NoResponse);
 		}
 
@@ -174,6 +182,7 @@ void Dynamixel::checkServoHealth(unsigned servo_index, hrt_abstime now)
 	}
 
 	_health_fail_count[servo_index] = 0;
+	setConnected(id, true);   // status 의 connected= 표시도 실제 응답 기준으로 맞춘다
 
 	if (torque == 1) {
 		setServoHealth(servo_index, ServoHealth::Ready);
@@ -199,7 +208,7 @@ void Dynamixel::checkServoHealth(unsigned servo_index, hrt_abstime now)
 		return;
 	}
 
-	// ③ 목표 위치를 먼저 써 둔다
+	// 목표 위치 결정
 	uint32_t goal_position = 0;
 	const bool recent_command = _last_goal_time[servo_index] != 0
 				    && now >= _last_goal_time[servo_index]
@@ -212,24 +221,38 @@ void Dynamixel::checkServoHealth(unsigned servo_index, hrt_abstime now)
 		return;
 	}
 
-	if (!writeRegister(id, ADDR_GOAL_POSITION, goal_position, 4)) {
-		return;
-	}
-
-	// ④ 토크 ON
+	// ③ 토크 ON (이 순간 서보는 현재 위치를 붙잡는다)
 	if (!enableTorque(id, true)) {
 		return;
 	}
 
-	// ⑤ 실제로 켜졌는지 확인
-	uint8_t verify = 0;
+	// ④ 토크를 켠 뒤에 목표 위치를 쓴다 → 서보가 중립(또는 마지막 명령)으로 이동
+	bool ok = writeRegister(id, ADDR_GOAL_POSITION, goal_position, 4);
 
-	if (readRegister(id, ADDR_TORQUE_ENABLE, 1, &verify) && verify == 1) {
-		PX4_INFO("servo %u (id=%u): torque ON, holding raw=%" PRIu32 "%s",
-			 servo_index + 1, static_cast<unsigned>(id), goal_position,
-			 recent_command ? " (last command)" : " (neutral)");
-		setServoHealth(servo_index, ServoHealth::Ready);
+	// ⑤ 토크와 목표 위치가 둘 다 의도대로 들어갔는지 다시 읽어 확인
+	uint8_t verify_torque = 0;
+	uint8_t goal_raw[4] {};
+
+	ok = ok && readRegister(id, ADDR_TORQUE_ENABLE, 1, &verify_torque) && verify_torque == 1;
+	ok = ok && readRegister(id, ADDR_GOAL_POSITION, 4, goal_raw);
+
+	const uint32_t verify_goal = static_cast<uint32_t>(goal_raw[0])
+				     | (static_cast<uint32_t>(goal_raw[1]) << 8)
+				     | (static_cast<uint32_t>(goal_raw[2]) << 16)
+				     | (static_cast<uint32_t>(goal_raw[3]) << 24);
+	ok = ok && verify_goal == goal_position;
+
+	if (!ok) {
+		// 토크만 켜지고 목표 위치가 안 들어간 상태로 남으면, 다음 점검에서 "토크=1 → Ready" 로
+		// 통과해 버려 엉뚱한 위치를 붙잡게 된다. 토크를 다시 꺼서 다음 점검 때 처음부터 재시도한다.
+		enableTorque(id, false);
+		return;
 	}
+
+	PX4_INFO("servo %u (id=%u): torque ON, goal raw=%" PRIu32 "%s",
+		 servo_index + 1, static_cast<unsigned>(id), goal_position,
+		 recent_command ? " (last command)" : " (neutral)");
+	setServoHealth(servo_index, ServoHealth::Ready);
 }
 
 void Dynamixel::setServoHealth(unsigned servo_index, ServoHealth health)
@@ -591,6 +614,17 @@ int Dynamixel::serialRead(uint8_t *buf, int len, hrt_abstime deadline)
 		px4_usleep(100);
 	}
 
+	// [진단] 회선에서 실제로 들어온 raw 바이트를 그대로 적어둔다.
+	//   여기는 모든 수신 경로(헤더 동기화/본문/CRC)가 거쳐가는 단일 지점이라
+	//   이 한 곳만 잡으면 트랜잭션 전체의 수신 바이트가 모인다.
+	if (total > 0) {
+		_rx_byte_count += static_cast<uint32_t>(total);
+
+		for (int i = 0; i < total && _rx_capture_len < RX_CAPTURE_MAX; ++i) {
+			_rx_capture[_rx_capture_len++] = buf[i];
+		}
+	}
+
 	return total;
 }
 
@@ -606,6 +640,10 @@ bool Dynamixel::flushInput()
 	if (r != 0) {
 		PX4_DEBUG("flushInput: tcflush 실패 r=%d errno=%d - 무시하고 진행", r, errno);
 	}
+
+	// [진단] flushInput 은 모든 송신 직전에 불린다 =  새 트랜잭션의 시작점.
+	//        여기서 수신 캡처를 비워야 status 가 '마지막 1회'를 보여준다.
+	_rx_capture_len = 0;
 
 	return true;   // ★ tcflush 실패해도 통신은 계속 진행
 }
@@ -710,6 +748,14 @@ int Dynamixel::txPacket(uint8_t *packet)
 
 	if (drain_result != 0) {
 		return -1;
+	}
+
+	// [진단] 보낸 바이트를 적어둔다. 수신 캡처와 비교하면
+	//        돌아온 게 '우리 에코'인지 '서보 응답'인지 바로 보인다.
+	_tx_capture_len = 0;
+
+	for (uint32_t i = 0; i < total_len && _tx_capture_len < TX_CAPTURE_MAX; ++i) {
+		_tx_capture[_tx_capture_len++] = packet[i];
 	}
 
 	++_tx_packet_count;
@@ -1344,7 +1390,9 @@ void Dynamixel::run()
 
 		// 토크 자동 관리: 250 ms 마다 서보 1개씩 돌아가며 점검 (서보당 1초 주기)
 		if (now >= _next_health_check_time) {
-			checkServoHealth(_health_check_index, now);
+			// now(루프 시작 시각)가 아니라 지금 시각을 넘긴다. 바로 위에서 명령을 쓰면
+			// _last_goal_time 이 now 보다 늦어져 "최근 명령 있음" 판정이 항상 실패하기 때문.
+			checkServoHealth(_health_check_index, hrt_absolute_time());
 			_health_check_index = (_health_check_index + 1) % _active_servo_count;
 			_next_health_check_time = now + HEALTH_CHECK_INTERVAL_US;
 		}
@@ -1417,6 +1465,38 @@ int Dynamixel::print_status()
 		 " crc=%" PRIu32 " device_error=%" PRIu32,
 		 _tx_packet_count, _rx_status_count, _timeout_count,
 		 _rx_crc_error_count, _rx_device_error_count);
+
+	// ---- [진단] 마지막 트랜잭션 raw 덤프 ----
+	{
+		static const char kHex[] = "0123456789ABCDEF";
+		char line[RX_CAPTURE_MAX * 3 + 1] {};
+
+		for (unsigned i = 0; i < _tx_capture_len; ++i) {
+			line[i * 3]     = kHex[(_tx_capture[i] >> 4) & 0x0F];
+			line[i * 3 + 1] = kHex[_tx_capture[i] & 0x0F];
+			line[i * 3 + 2] = ' ';
+		}
+
+		line[_tx_capture_len * 3] = '\0';
+		PX4_INFO("last TX (%u B): %s", static_cast<unsigned>(_tx_capture_len), line);
+
+		for (unsigned i = 0; i < _rx_capture_len; ++i) {
+			line[i * 3]     = kHex[(_rx_capture[i] >> 4) & 0x0F];
+			line[i * 3 + 1] = kHex[_rx_capture[i] & 0x0F];
+			line[i * 3 + 2] = ' ';
+		}
+
+		line[_rx_capture_len * 3] = '\0';
+
+		if (_rx_capture_len == 0) {
+			PX4_INFO("last RX (0 B): <침묵 - 한 바이트도 안 들어옴>");
+
+		} else {
+			PX4_INFO("last RX (%u B): %s", static_cast<unsigned>(_rx_capture_len), line);
+		}
+
+		PX4_INFO("rx bytes total=%" PRIu32, _rx_byte_count);
+	}
 
 	for (unsigned i = 0; i < _active_servo_count; ++i) {
 		PX4_INFO("servo %u id=%u connected=%s zero=%" PRId32 " dir=%" PRId32

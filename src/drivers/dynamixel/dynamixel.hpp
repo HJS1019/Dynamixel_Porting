@@ -210,6 +210,20 @@ private:
 	uint32_t _rx_device_error_count{0};
 	uint8_t _connected_mask{0};
 
+	// ---- [진단] 마지막 트랜잭션의 raw 바이트 ----
+	//  TX 캡처와 RX 캡처를 나란히 보면 다음을 구분할 수 있다.
+	//   RX 0바이트          : 회선 침묵 (서보가 응답 안 함 / 신호가 안 나감)
+	//   RX == TX            : single-wire 에코만 돌아옴 (역시 서보 무응답)
+	//   RX 가 엉뚱한 바이트 : 보드레이트 불일치 또는 파형 왜곡
+	//   RX 에 FF FF FD 포함 : 서보가 제대로 응답 중
+	static constexpr unsigned RX_CAPTURE_MAX = 32;
+	static constexpr unsigned TX_CAPTURE_MAX = 16;
+	uint32_t _rx_byte_count{0};
+	uint8_t  _rx_capture[RX_CAPTURE_MAX] {};
+	uint8_t  _tx_capture[TX_CAPTURE_MAX] {};
+	uint8_t  _rx_capture_len{0};
+	uint8_t  _tx_capture_len{0};
+
 	PendingCommand _pending {};
 	pthread_mutex_t _cmd_mutex {};
 	bool _cmd_mutex_initialized{false};
