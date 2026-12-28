@@ -98,6 +98,10 @@ def process_message_type(msg_type):
     msg_type['dds_type'] = msg_type['type'].replace("::msg::", "::msg::dds_::") + "_"
     # topic_simple: eg vehicle_status
     msg_type['topic_simple'] = msg_type['topic'].split('/')[-1]
+    # Keep the ROS topic name while routing ingress to a dedicated uORB alias.
+    msg_type['orb_topic'] = msg_type.get('orb_topic', msg_type['topic_simple'])
+    if not re.fullmatch(r'[a-z][a-z0-9_]*', msg_type['orb_topic']):
+        raise ValueError('Invalid orb_topic: ' + msg_type['orb_topic'])
 
 pubs_not_empty = msg_map['publications'] is not None
 if pubs_not_empty:

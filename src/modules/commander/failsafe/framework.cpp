@@ -81,6 +81,15 @@ uint8_t FailsafeBase::update(const hrt_abstime &time_us, const State &state, boo
 
 	checkStateAndMode(time_us, state, status_flags);
 	removeNonActivatedActions();
+
+	// A mode request can clear a mode-specific failure in this very update
+	// (e.g. Offboard loss -> operator-requested Land). Re-evaluate the clear
+	// condition after checks so that the request need not be sent twice.
+	// removeActions still refuses to remove any failure that remains active.
+	if (user_intended_mode_updated || (_last_armed && !state.armed)) {
+		removeActions(ClearCondition::OnModeChangeOrDisarm);
+	}
+
 	clearDelayIfNeeded(state, status_flags);
 
 	SelectedActionState action_state{};

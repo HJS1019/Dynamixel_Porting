@@ -40,6 +40,8 @@
 
 #include "PositionControl/PositionControl.hpp"
 #include "GotoControl.hpp"
+#include "ManualPositionReference.hpp"
+#include "OffboardPositionReference.hpp"
 
 #include <lib/geo/geo.h>
 #include <matrix/matrix/math.hpp>
@@ -121,6 +123,8 @@ private:
 
 	uORB::Subscription _hover_thrust_estimate_sub{ORB_ID(hover_thrust_estimate)};
 	uORB::Subscription _trajectory_setpoint_sub{ORB_ID(trajectory_setpoint)};
+	uORB::Subscription _offboard_trajectory_sub{ORB_ID(offboard_trajectory_setpoint)};
+	uORB::Subscription _offboard_control_mode_sub{ORB_ID(offboard_control_mode)};
 	uORB::Subscription _vehicle_constraints_sub{ORB_ID(vehicle_constraints)};
 	uORB::Subscription _vehicle_control_mode_sub{ORB_ID(vehicle_control_mode)};
 	uORB::Subscription _vehicle_land_detected_sub{ORB_ID(vehicle_land_detected)};
@@ -137,6 +141,10 @@ private:
 	vehicle_control_mode_s _vehicle_control_mode{};
 	vehicle_status_s _vehicle_status{};
 	trajectory_setpoint_s _trajectory_setpoint{};
+	offboard_control_mode_s _offboard_control_mode{};
+	OffboardPositionReference _offboard_reference;
+	bool _offboard_mode{false};
+	hrt_abstime _last_offboard_warning{0};
 
 	matrix::Vector4f _auto_pose_setpoint{0.f, 0.f, 0.f, 0.f};
 	matrix::Vector4f _auto_velocity_ff{0.f, 0.f, 0.f, 0.f};
@@ -157,6 +165,11 @@ private:
 	bool _controller_update_success{false};
 	bool _failsafe_update_success{true};
 	bool _previous_armed{false};
+	manual_control_setpoint_s _rc_input{};
+	bool _rc_input_valid{false};
+	bool _manual_position_mode{false};
+	bool _manual_reference_enabled{false};
+	hrt_abstime _legacy_mode_entry_time{0};
 
 	custom_control_mode_s _custom_control_mode{}; // custom
 	custom_command_position_mode_s _custom_command_position_mode{}; // custom
@@ -209,6 +222,15 @@ private:
 		(ParamFloat<px4::params::MPC_LAND_SPEED>)   _param_mpc_land_speed,
 
 		(ParamFloat<px4::params::MPC_VEL_MANUAL>)   _param_mpc_vel_manual,
+		(ParamFloat<px4::params::MPC_HOLD_DZ>)      _param_mpc_hold_dz,
+		(ParamFloat<px4::params::MPC_XY_MAN_EXPO>)  _param_mpc_xy_man_expo,
+		(ParamFloat<px4::params::COM_RC_LOSS_T>)    _param_com_rc_loss_t,
+		(ParamFloat<px4::params::COM_OF_LOSS_T>)    _param_com_of_loss_t,
+		(ParamFloat<px4::params::PAL_RC_HGT>)       _param_pal_rc_hgt,
+		(ParamFloat<px4::params::PAL_RC_VZ>)        _param_pal_rc_vz,
+		(ParamFloat<px4::params::PAL_RC_STOP>)      _param_pal_rc_stop,
+		(ParamFloat<px4::params::PAL_RC_DZ>)        _param_pal_rc_dz,
+		(ParamFloat<px4::params::PAL_RC_VXY>)       _param_pal_rc_vxy,
 		(ParamFloat<px4::params::MPC_VEL_MAN_BACK>) _param_mpc_vel_man_back,
 		(ParamFloat<px4::params::MPC_VEL_MAN_SIDE>) _param_mpc_vel_man_side,
 		(ParamFloat<px4::params::MPC_XY_CRUISE>)    _param_mpc_xy_cruise,
@@ -272,6 +294,9 @@ private:
 
 
 	float pose_z_setpoint = 0.f;
+
+	ManualPositionReference _manual_reference;
+	matrix::Vector4f _rc_velocity_ff{0.f, 0.f, 0.f, 0.f};
 
 	matrix::Vector4f base_setpoint{0.f, 0.f, 0.f, 0.f};
 	matrix::Vector4f manual_setpoint{0.f, 0.f, 0.f, 0.0f};

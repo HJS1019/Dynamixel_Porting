@@ -174,7 +174,7 @@ private:
 
 	float xc = 0.0;
 	float yc = 0.0;
-	float zc = 0.0;
+	float zc = 0.0f;
 
 
 	// ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ Servo Allocation (라떼판다 이식) ㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡㅡ //

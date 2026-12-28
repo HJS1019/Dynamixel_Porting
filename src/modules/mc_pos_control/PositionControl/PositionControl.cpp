@@ -41,9 +41,6 @@
 #include <mathlib/mathlib.h>
 #include <px4_platform_common/defines.h>
 #include <geo/geo.h>
-#include <uORB/Publication.hpp>
-#include <uORB/topics/custom_dt.h>
-#include <drivers/drv_hrt.h>
 
 //lib/geo/geo.h float CONSTANTS_ONE_G = 9.80665f;
 
@@ -143,6 +140,7 @@ bool PositionControl::update(const float dt, bool arm_flag, bool pos_flag)
 	}
 
 	if (!arm_flag) {
+		_manual_velocity_initialized = false;
 		_vel_sp.zero();
 		_acc_sp.zero();
 		_thr_sp.zero();
@@ -150,11 +148,40 @@ bool PositionControl::update(const float dt, bool arm_flag, bool pos_flag)
 	}
 
 	const bool valid = _inputValid(dt);
+	if (!valid) {
+		// An invalid input must never re-publish the previous force as if it
+		// were a new valid control result. Commander still owns mode failsafe.
+		_manual_velocity_initialized = false;
+		_vel_sp.zero();
+		_acc_sp.zero();
+		_thr_sp.zero();
+		return false;
+	}
 
 	if (valid) {
 
 		{
 			_positionControl();
+
+			if (_manual_position) {
+				if (!_manual_velocity_initialized) {
+					_manual_velocity_previous = _vel;
+					_manual_velocity_initialized = true;
+				}
+
+				// Position feedback must not reintroduce a velocity step when a
+				// braking mask changes or a fixed hold target sees a disturbance.
+				Vector2f delta = Vector2f(_vel_sp.xy()) - Vector2f(_manual_velocity_previous.xy());
+				const float max_delta = math::max(_manual_acceleration(0), 0.01f) * dt;
+
+				if (delta.norm() > max_delta) { delta *= max_delta / delta.norm(); }
+
+				_vel_sp.xy() = Vector2f(_manual_velocity_previous.xy()) + delta;
+				_vel_sp(2) = math::constrain(_vel_sp(2),
+							   _manual_velocity_previous(2) - math::max(_manual_acceleration(1), 0.01f) * dt,
+							   _manual_velocity_previous(2) + math::max(_manual_acceleration(2), 0.01f) * dt);
+				_manual_velocity_previous = _vel_sp;
+			}
 
 			// custom_dt_s m{};
 			// m.timestamp = now0;
@@ -193,7 +220,15 @@ bool PositionControl::update(const float dt, bool arm_flag, bool pos_flag)
 
 
 	// There has to be a valid output acceleration and thrust setpoint otherwise something went wrong
-	return valid && _acc_sp.isAllFinite() && _thr_sp.isAllFinite();
+	if (!_acc_sp.isAllFinite() || !_thr_sp.isAllFinite()) {
+		_vel_sp.zero();
+		_acc_sp.zero();
+		_thr_sp.zero();
+		resetIntegral();
+		return false;
+	}
+
+	return true;
 }
 
 void PositionControl::_positionControl()
@@ -209,7 +244,14 @@ void PositionControl::_positionControl()
 	// _vel_sp(2) = math::constrain(vel_sp_position(2), static_cast<float>(-0.5), static_cast<float>(0.5));//_lim_vel_down -0.5
 
 
-	Vector3f vel_sp_position = (_pos_sp - _pos).emult(_gain_pos_p) - _vel.emult(_gain_pos_d);
+	Vector3f position_error = _pos_sp - _pos;
+
+	// During braking do not pull back towards the stick-release point. The
+	// generator captures the settled position once, then restores position hold.
+	if (_brake_xy) { position_error(0) = position_error(1) = 0.f; }
+	if (_brake_z) { position_error(2) = 0.f; }
+
+	Vector3f vel_sp_position = position_error.emult(_gain_pos_p) - _vel.emult(_gain_pos_d);
 
 	vel_sp_position(0) += _vel_ff(0);
 	vel_sp_position(1) += _vel_ff(1);
@@ -218,6 +260,14 @@ void PositionControl::_positionControl()
 	_vel_sp(0) = math::constrain(vel_sp_position(0), -_lim_vel_horizontal, _lim_vel_horizontal);
 	_vel_sp(1) = math::constrain(vel_sp_position(1), -_lim_vel_horizontal, _lim_vel_horizontal);
 	_vel_sp(2) = math::constrain(vel_sp_position(2), -_lim_vel_up, _lim_vel_down);
+
+	if (_manual_position) {
+		const float speed = Vector2f(_vel_sp.xy()).norm();
+
+		if (speed > _lim_vel_horizontal && speed > FLT_EPSILON) {
+			_vel_sp.xy() *= _lim_vel_horizontal / speed;
+		}
+	}
 
 }
 

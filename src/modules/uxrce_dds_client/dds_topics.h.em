@@ -25,6 +25,7 @@ import os
 #include <uORB/Publication.hpp>
 #include <uORB/PublicationMulti.hpp>
 #include <uORB/uORB.h>
+#include <lib/palletrone/OffboardPositionPolicy.hpp>
 @[for include in type_includes]@
 #include <uORB/ucdr/@(include).h>
 #include <uORB/topics/@(include).h>
@@ -125,11 +126,11 @@ void SendTopicsSubs::update(uxrSession *session, uxrStreamId reliable_out_stream
 // Publishers for received messages
 struct RcvTopicsPubs {
 @[    for sub in subscriptions]@
-	uORB::Publication<@(sub['simple_base_type'])_s> @(sub['topic_simple'])_pub{ORB_ID(@(sub['topic_simple']))};
+	uORB::Publication<@(sub['simple_base_type'])_s> @(sub['topic_simple'])_pub{ORB_ID(@(sub['orb_topic']))};
 @[    end for]@
 
 @[    for sub in subscriptions_multi]@
-	uORB::PublicationMulti<@(sub['simple_base_type'])_s> @(sub['topic_simple'])_pub{ORB_ID(@(sub['topic_simple']))};
+	uORB::PublicationMulti<@(sub['simple_base_type'])_s> @(sub['topic_simple'])_pub{ORB_ID(@(sub['orb_topic']))};
 @[    end for]@
 
 	uint32_t num_payload_received{};
@@ -149,7 +150,17 @@ static void on_topic_update(uxrSession *session, uxrObjectId object_id, uint16_t
 	case @(idx)+ (65535U / 32U) + 1: {
 			@(sub['simple_base_type'])_s data;
 
+@[        if sub.get('strict_timestamp', False)]@
+			// These messages start with uint64 timestamp. Preserve invalid stamps
+			// instead of the generic deserializer's zero/future -> receive-time fixup.
+			if (length < ucdr_topic_size_@(sub['simple_base_type'])()) { break; }
+			uint64_t remote_timestamp;
+			memcpy(&remote_timestamp, ub->iterator, sizeof(remote_timestamp));
+@[        end if]@
 			if (ucdr_deserialize_@(sub['simple_base_type'])(*ub, data, time_offset_us)) {
+@[        if sub.get('strict_timestamp', False)]@
+				data.timestamp = palletrone::translateTimestamp(remote_timestamp, time_offset_us);
+@[        end if]@
 				//print_message(ORB_ID(@(sub['simple_base_type'])), data);
 				pubs->@(sub['topic_simple'])_pub.publish(data);
 			}

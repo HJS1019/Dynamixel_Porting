@@ -11,6 +11,16 @@ bool FlightTask::activate(const trajectory_setpoint_s &last_setpoint)
 {
 	_resetSetpoints();
 	_setDefaultConstraints();
+
+	// A task initialized from the current estimate is already in this reset
+	// frame. Use the same cached sample that updateInitialize() evaluated, not
+	// a new subscription read. A task-to-task handover may override this baseline
+	// with the previous task's counters to account for pending resets.
+	const vehicle_local_position_s &local_position = _sub_vehicle_local_position.get();
+	_reset_counters = {local_position.xy_reset_counter, local_position.vxy_reset_counter,
+			   local_position.z_reset_counter, local_position.vz_reset_counter,
+			   local_position.heading_reset_counter};
+
 	_time_stamp_activate = hrt_absolute_time();
 	_gear = empty_landing_gear_default_keep;
 	return true;

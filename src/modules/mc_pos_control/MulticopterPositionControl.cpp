@@ -439,7 +439,7 @@ void MulticopterPositionControl::updateAutoSetpoint(const trajectory_setpoint_s 
 void MulticopterPositionControl::publishControllerStatus(hrt_abstime now)
 {
 	if (!_mode_changed && _last_status_publish != 0 && now >= _last_status_publish
-	    && now - _last_status_publish < 200_ms) {
+	    && now - _last_status_publish < 50_ms) {
 		return;
 	}
 
@@ -464,6 +464,17 @@ void MulticopterPositionControl::publishControllerStatus(hrt_abstime now)
 	status.attitude_valid = _control.hasValidAttitude();
 	status.controller_update_success = _controller_update_success;
 	status.failsafe_update_success = _failsafe_update_success;
+	status.manual_position_mode = _manual_position_mode;
+	status.manual_reference_enabled = _manual_reference_enabled;
+	status.rc_input_valid = _rc_input_valid;
+	status.rc_timestamp_sample = _rc_input.timestamp_sample;
+	status.rc_xy_phase = static_cast<uint8_t>(_manual_reference.xyPhase());
+	status.rc_z_phase = static_cast<uint8_t>(_manual_reference.zPhase());
+	status.rc_origin_z = _manual_reference.originZ();
+	for (int axis = 0; axis < 3; ++axis) {
+		status.active_position[axis] = _active_pose_setpoint(axis);
+		status.active_velocity_ff[axis] = _active_velocity_ff(axis);
+	}
 	_controller_status_pub.publish(status);
 	_last_status_publish = now;
 }
@@ -544,16 +555,20 @@ void MulticopterPositionControl::Run()
 
 	_custom_control_mode_sub.update(&_custom_control_mode);
 
-	manual_control_setpoint_s rpyz_cmd{};
+	const hrt_abstime now = hrt_absolute_time();
+	_manual_control_setpoint_sub.update(&_rc_input);
+	_rc_input_valid = ManualPositionReference::fresh(_rc_input.valid, _rc_input.timestamp_sample, now,
+						       _param_com_rc_loss_t.get())
+			  && Vector3f{_rc_input.pitch, _rc_input.roll, _rc_input.throttle}.isAllFinite();
 
+	// One selected, age-checked manual sample for all RC paths. Preserve the
+	// existing yaw offset on input loss instead of snapping it back to zero.
+	manual_setpoint(0) = _rc_input_valid ? _rc_input.pitch : 0.f;
+	manual_setpoint(1) = _rc_input_valid ? _rc_input.roll : 0.f;
+	manual_setpoint(2) = _rc_input_valid ? -_rc_input.throttle : 0.f;
 
-	//FROM SBUS
-	if (_manual_control_setpoint_sub.update(&rpyz_cmd)) {
-		const Vector4f manual_candidate{rpyz_cmd.pitch, rpyz_cmd.roll, -rpyz_cmd.throttle, rpyz_cmd.yaw};
-
-		if (manual_candidate.isAllFinite()) {
-			manual_setpoint = manual_candidate;
-		}
+	if (_rc_input_valid && PX4_ISFINITE(_rc_input.yaw)) {
+		manual_setpoint(3) = _rc_input.yaw;
 	}
 
 	// FROM ROS SEUK. position command
@@ -586,6 +601,32 @@ void MulticopterPositionControl::Run()
 	}
 
 	const bool armed = _vehicle_control_mode.flag_armed;
+
+	// Estimator translations affect stored references and the arm-height
+	// envelope together. Heading resets never rotate a local position target.
+	if (vehicle_local_position.xy_reset_counter != _xy_reset_counter) {
+		const Vector2f delta{vehicle_local_position.delta_xy};
+		_manual_reference.resetXY(delta);
+		_offboard_reference.reset(vehicle_local_position.timestamp_sample, {delta(0), delta(1), 0.f}, 0.f);
+		if (delta.isAllFinite()) {
+			base_setpoint(0) += delta(0);
+			base_setpoint(1) += delta(1);
+		}
+		_xy_reset_counter = vehicle_local_position.xy_reset_counter;
+	}
+
+	if (vehicle_local_position.z_reset_counter != _z_reset_counter) {
+		_manual_reference.resetZ(vehicle_local_position.delta_z);
+		_offboard_reference.reset(vehicle_local_position.timestamp_sample, {0.f, 0.f, vehicle_local_position.delta_z}, 0.f);
+		if (PX4_ISFINITE(vehicle_local_position.delta_z)) { base_setpoint(2) += vehicle_local_position.delta_z; }
+		_z_reset_counter = vehicle_local_position.z_reset_counter;
+	}
+
+	if (vehicle_local_position.heading_reset_counter != _heading_reset_counter) {
+		_offboard_reference.reset(vehicle_local_position.timestamp_sample, {}, vehicle_local_position.delta_heading);
+		if (PX4_ISFINITE(vehicle_local_position.delta_heading)) { base_setpoint(3) += vehicle_local_position.delta_heading; }
+		_heading_reset_counter = vehicle_local_position.heading_reset_counter;
+	}
 
 	if ((!armed || (armed && !_previous_armed)) && _states.position.isAllFinite() && PX4_ISFINITE(_states.yaw)) {
 		base_setpoint = {_states.position(0), _states.position(1), _states.position(2), _states.yaw};
@@ -636,58 +677,69 @@ void MulticopterPositionControl::Run()
 	}
 
 
-	// SEUK
-	// pose_setpoint: 최종 커맨드
-	// base_setpoint: 암 이전에 픽스호크 위치. 땅바닥에서 흘러가는거 대응
-	// manual_setpoint: sbus 신호로부터 생성
-	// custom_command_position: ros2에서 날라오는 커맨드 위치
-	// 각각 인덱스별로 x, y, z, yaw임
-	/*const bool auto_enabled = _vehicle_control_mode.flag_control_auto_enabled;
-
-	if (!auto_enabled) {
-		const float altitude_limit = 0.5f;
-
-		if (manual_setpoint(2) < -0.4f) { pose_z_setpoint -= 0.001f; }
-		else if (manual_setpoint(2) > 0.4f) { pose_z_setpoint += 0.001f; }
-
-		pose_z_setpoint = math::constrain(pose_z_setpoint, -altitude_limit, 0.f);
-		pose_setpoint(0) = base_setpoint(0) + manual_setpoint(0) + custom_command_position(0);
-		pose_setpoint(1) = base_setpoint(1) + manual_setpoint(1) + custom_command_position(1);
-	//pose_setpoint(2) = base_setpoint(2) + manual_setpoint(2);
-
-		pose_setpoint(2) = base_setpoint(2) + pose_z_setpoint + custom_command_position(2);
-		pose_setpoint(3) = base_setpoint(3) + manual_setpoint(3) + custom_command_position(3);
-	}
-
-	// if a goto setpoint available this publishes a trajectory setpoint to go there
-
-	if (_goto_control.checkForSetpoint(vehicle_local_position.timestamp_sample,
-		_vehicle_control_mode.flag_multicopter_position_control_enabled)) {
-			_goto_control.update(dt, _states.position, _states.yaw, pose_setpoint);}*/
-
-	const hrt_abstime now = hrt_absolute_time();
-
 	// Update both AUTO inputs before mode handling and takeoff intent are evaluated.
 	_vehicle_constraints_sub.update(&_vehicle_constraints);
 	_trajectory_setpoint_sub.update(&_trajectory_setpoint);
 
-	// FROM ROS SEUK. velocity command (feed forward)
-	if (_custom_command_velocity_mode_sub.update(&_custom_command_velocity_mode)) {
-		const Vector4f velocity_candidate{_custom_command_velocity_mode.setpoint[0],
-						  _custom_command_velocity_mode.setpoint[1],
-						  _custom_command_velocity_mode.setpoint[2],
-						  _custom_command_velocity_mode.setpoint[3]};
-
-		if (velocity_candidate.isAllFinite()) {
-			custom_command_velocity = velocity_candidate;
-		}
-	}
-
 	const uint8_t nav_state = _vehicle_status.nav_state;
 	const bool auto_enabled = isAutoNavigationState(nav_state);
+	_offboard_mode = nav_state == vehicle_status_s::NAVIGATION_STATE_OFFBOARD;
 	_auto_takeoff = nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_TAKEOFF;
 	_auto_land = nav_state == vehicle_status_s::NAVIGATION_STATE_AUTO_LAND;
 	_mode_changed = nav_state != _previous_nav_state;
+	_manual_position_mode = nav_state == vehicle_status_s::NAVIGATION_STATE_POSCTL;
+	_manual_reference_enabled = _manual_position_mode && _vehicle_control_mode.flag_control_manual_enabled
+				    && _vehicle_control_mode.flag_control_position_enabled
+				    && _vehicle_control_mode.flag_control_altitude_enabled
+				    && ManualPositionReference::fresh(true, vehicle_local_position.timestamp_sample, now, 0.5f);
+
+	// DDS ingress has its own uORB alias. Onboard/RC/AUTO trajectories cannot
+	// become Offboard goals, and a running ROS publisher cannot overwrite AUTO.
+	_offboard_control_mode_sub.update(&_offboard_control_mode);
+	trajectory_setpoint_s offboard_goal{};
+	const bool new_offboard_goal = _offboard_trajectory_sub.update(&offboard_goal);
+	const auto previous_offboard_result = _offboard_reference.result();
+	const Vector4f current_pose{_states.position(0), _states.position(1), _states.position(2), _states.yaw};
+	_offboard_reference.update(now, _offboard_mode, armed, current_pose, _offboard_control_mode,
+				   static_cast<uint64_t>(math::max(_param_com_of_loss_t.get(), 0.f) * 1_s),
+				   new_offboard_goal ? &offboard_goal : nullptr);
+
+	if (_offboard_mode && _offboard_reference.result() != previous_offboard_result
+	    && _offboard_reference.result() >= palletrone::OffboardResult::HeartbeatLost
+	    && now - _last_offboard_warning > 1_s) {
+		PX4_WARN("Offboard: %s", palletrone::resultName(_offboard_reference.result()));
+		_last_offboard_warning = now;
+	}
+
+	// Legacy ROS feedforward is accepted only in its active mode, with a new
+	// sample after mode entry. Cached Position/AUTO commands cannot reappear.
+	if (_mode_changed || !armed) {
+		_legacy_mode_entry_time = now;
+		custom_command_velocity.zero();
+	}
+
+	if (_custom_command_velocity_mode_sub.update(&_custom_command_velocity_mode)
+	    && !auto_enabled && !_manual_position_mode && !_offboard_mode && armed
+	    && _custom_command_velocity_mode.timestamp >= _legacy_mode_entry_time) {
+		const Vector4f candidate{_custom_command_velocity_mode.setpoint};
+		if (candidate.isAllFinite()) { custom_command_velocity = candidate; }
+		else { custom_command_velocity.zero(); }
+	}
+
+	if (!auto_enabled && !_manual_position_mode && !_offboard_mode
+	    && !ManualPositionReference::fresh(true, _custom_command_velocity_mode.timestamp, now, 0.5f)) {
+		custom_command_velocity.zero();
+	}
+
+	if (!auto_enabled && !_offboard_mode && (_mode_changed || !armed)
+	    && _states.position.isAllFinite() && PX4_ISFINITE(_states.yaw)) {
+		base_setpoint = {_states.position(0) - manual_setpoint(0) - custom_command_position(0),
+				 _states.position(1) - manual_setpoint(1) - custom_command_position(1),
+				 _states.position(2) - custom_command_position(2),
+				 _states.yaw - manual_setpoint(3) - custom_command_position(3)};
+		pose_z_setpoint = 0.f;
+	}
+
 
 	if (auto_enabled && (!_auto_mode_active || _mode_changed)) {
 		_auto_velocity_ff.zero();
@@ -726,27 +778,34 @@ void MulticopterPositionControl::Run()
 			    && trajectory_not_from_previous_mode && trajectory_within_timeout
 			    && isTrajectorySetpointValid(_trajectory_setpoint);
 
-	if (!auto_enabled) {
-		//const float altitude_limit = 30.f;   // 운용 고도에 맞춰 조정
-		const float altitude_limit = 1.5f;   // 운용 고도에 맞춰 조정
-		const float manual_z_rate  = 0.2f;   // [m/s]
+	// One deadzone for manual XYZ and takeoff intent. Retain any larger
+	// existing hold deadzone, without changing RC calibration or yaw input.
+	const float rc_deadzone = math::max(_param_pal_rc_dz.get(), _param_mpc_hold_dz.get());
 
-		if (manual_setpoint(2) < -0.4f) {
-			pose_z_setpoint -= manual_z_rate * dt;
-
-		} else if (manual_setpoint(2) > 0.4f) {
-			pose_z_setpoint += manual_z_rate * dt;
-		}
-
+	if (!auto_enabled && !_manual_position_mode && !_offboard_mode) {
+		const float altitude_limit = math::max(_param_pal_rc_hgt.get(), 0.f);
+		const float speed_up = math::max(math::min(_param_pal_rc_vz.get(), _param_mpc_z_vel_max_up.get()), 0.f);
+		const float speed_down = math::max(math::min(_param_pal_rc_vz.get(), _param_mpc_z_vel_max_dn.get()), 0.f);
+		const float z_stick = armed && _rc_input_valid
+				      ? ManualPositionReference::stick(manual_setpoint(2), rc_deadzone) : 0.f;
+		pose_z_setpoint += z_stick * (z_stick < 0.f ? speed_up : speed_down) * dt;
 		pose_z_setpoint = math::constrain(pose_z_setpoint, -altitude_limit, 0.f);
 
+		// Legacy non-Position modes retain their custom ROS offsets and RC tilt.
 		pose_setpoint(0) = base_setpoint(0) + manual_setpoint(0) + custom_command_position(0);
 		pose_setpoint(1) = base_setpoint(1) + manual_setpoint(1) + custom_command_position(1);
-		pose_setpoint(2) = base_setpoint(2) + pose_z_setpoint    + custom_command_position(2);
+		pose_setpoint(2) = base_setpoint(2) + pose_z_setpoint + custom_command_position(2);
 		pose_setpoint(3) = base_setpoint(3) + manual_setpoint(3) + custom_command_position(3);
 	}
 
-	_takeoff_intent = _vehicle_constraints.want_takeoff || (_auto_takeoff && _trajectory_fresh);
+	_takeoff_intent = _offboard_mode
+			  ? (armed && _vehicle_control_mode.flag_control_offboard_enabled
+			     && _vehicle_control_mode.flag_control_position_enabled
+			     && _offboard_reference.wantsTakeoff(_states.position(2)))
+			  : _manual_position_mode
+			  ? (armed && _manual_reference_enabled && _rc_input_valid
+			     && ManualPositionReference::stick(_rc_input.throttle, rc_deadzone) > 0.f)
+			  : (_vehicle_constraints.want_takeoff || (_auto_takeoff && _trajectory_fresh));
 	const float takeoff_target_speed =
 		math::max(math::min(_param_mpc_tko_speed.get(), _param_mpc_z_vel_max_up.get()), 0.f);
 	_takeoff.updateTakeoffState(_vehicle_control_mode.flag_armed,
@@ -759,7 +818,6 @@ void MulticopterPositionControl::Run()
 	_raw_takeoff_ramp = _takeoff.updateRamp(dt, takeoff_target_speed);
 	const bool takeoff_ramp_active = _takeoff.getTakeoffState() < TakeoffState::flight;
 	_velocity_limit_up = takeoff_ramp_active ? _raw_takeoff_ramp : _param_mpc_z_vel_max_up.get();
-	_control.setVelocityLimits(_param_mpc_xy_vel_max.get(), _velocity_limit_up, _param_mpc_z_vel_max_dn.get());
 
 	takeoff_status_s takeoff_status{};
 	takeoff_status.takeoff_state = static_cast<uint8_t>(_takeoff.getTakeoffState());
@@ -767,7 +825,68 @@ void MulticopterPositionControl::Run()
 	takeoff_status.timestamp     = now;
 	_takeoff_status_pub.publish(takeoff_status);
 
-	if (auto_enabled) {
+	ManualPositionReference::Config rc_config;
+	// Separate Palletrone manual cap also works with older saved MPC values.
+	// AUTO/Offboard limits and existing smaller manual limits are preserved.
+	rc_config.speed_xy = math::max(math::min(_param_pal_rc_vxy.get(),
+					       math::min(_param_mpc_vel_manual.get(), _param_mpc_xy_vel_max.get())), 0.f);
+	rc_config.speed_back = _param_mpc_vel_man_back.get() < 0.f ? rc_config.speed_xy
+			       : math::min(rc_config.speed_xy, _param_mpc_vel_man_back.get());
+	rc_config.speed_side = _param_mpc_vel_man_side.get() < 0.f ? rc_config.speed_xy
+			       : math::min(rc_config.speed_xy, _param_mpc_vel_man_side.get());
+	rc_config.speed_up = math::max(math::min(_param_pal_rc_vz.get(), _velocity_limit_up), 0.f);
+	rc_config.speed_down = math::max(math::min(_param_pal_rc_vz.get(), _param_mpc_z_vel_max_dn.get()), 0.f);
+	rc_config.accel_xy = _param_mpc_acc_hor_max.get();
+	rc_config.accel_up = _param_mpc_acc_up_max.get();
+	rc_config.accel_down = _param_mpc_acc_down_max.get();
+	rc_config.deadzone = rc_deadzone;
+	rc_config.expo_xy = _param_mpc_xy_man_expo.get();
+	rc_config.error_xy = _param_mpc_xy_err_max.get();
+	rc_config.height = _param_pal_rc_hgt.get();
+	rc_config.stop_speed = _param_pal_rc_stop.get();
+	// Position feedback and feedforward share the same manual speed envelope.
+	const float control_speed_xy = _manual_position_mode ? rc_config.speed_xy : _param_mpc_xy_vel_max.get();
+	const float control_speed_up = _manual_position_mode ? rc_config.speed_up : _velocity_limit_up;
+	const float control_speed_down = _manual_position_mode ? rc_config.speed_down : _param_mpc_z_vel_max_dn.get();
+	_control.setVelocityLimits(control_speed_xy, control_speed_up, control_speed_down);
+	ManualPositionReference::Input rc_state;
+	rc_state.position = _states.position;
+	rc_state.velocity = _states.velocity;
+	rc_state.yaw = _states.yaw;
+	rc_state.pitch = _rc_input.pitch;
+	rc_state.roll = _rc_input.roll;
+	rc_state.throttle = _rc_input.throttle;
+	rc_state.armed = armed;
+	rc_state.enabled = _manual_reference_enabled;
+	rc_state.landed = _vehicle_land_detected.landed;
+	rc_state.rc_valid = _rc_input_valid;
+	_manual_reference.update(dt, rc_state, rc_config);
+	_rc_velocity_ff.zero();
+
+	if (_manual_position_mode) {
+		for (int axis = 0; axis < 3; ++axis) {
+			const bool ready = axis < 2 ? _manual_reference.xyPhase() != ManualPositionReference::Phase::Disabled
+					  : _manual_reference.zPhase() != ManualPositionReference::Phase::Disabled;
+			pose_setpoint(axis) = ready ? _manual_reference.position()(axis) : _states.position(axis);
+			_rc_velocity_ff(axis) = ready ? _manual_reference.velocity()(axis) : 0.f;
+		}
+
+		// Retain the existing yaw offset convention, separate from RC XYZ.
+		pose_setpoint(3) = base_setpoint(3) + manual_setpoint(3) + custom_command_position(3);
+	}
+
+	_control.setManualAccelerationLimits(rc_config.accel_xy, rc_config.accel_up, rc_config.accel_down);
+	_control.setManualPositionMode(_manual_reference_enabled,
+				       _manual_reference.xyPhase() == ManualPositionReference::Phase::Brake,
+				       _manual_reference.zPhase() == ManualPositionReference::Phase::Brake);
+
+	if (_offboard_mode) {
+		if (!_offboard_reference.getSetpoint(_active_pose_setpoint, _active_velocity_ff)) {
+			_active_pose_setpoint = current_pose;
+			_active_velocity_ff.zero();
+		}
+
+	} else if (auto_enabled) {
 		if (_trajectory_fresh) {
 			if (_auto_land) {
 				// LAND position[2] can be the ground altitude. Integrate the limited
@@ -817,7 +936,7 @@ void MulticopterPositionControl::Run()
 		}
 
 		_active_pose_setpoint = pose_setpoint;
-		_active_velocity_ff = custom_command_velocity;
+		_active_velocity_ff = _manual_position_mode ? _rc_velocity_ff : custom_command_velocity;
 	}
 
 	_control.setInputSetpoint(_active_pose_setpoint);
@@ -837,7 +956,7 @@ void MulticopterPositionControl::Run()
 	if (!_controller_update_success) {
 		// Failsafe
 		_control.setInputSetpoint(_active_pose_setpoint);
-		_control.setVelocityLimits(_param_mpc_xy_vel_max.get(), _velocity_limit_up, _param_mpc_z_vel_max_dn.get());
+		_control.setVelocityLimits(control_speed_xy, control_speed_up, control_speed_down);
 		_control.setAccelerationLimits(_param_mpc_xy_acc_max.get(), _param_mpc_z_acc_max_up.get());
 		_failsafe_update_success = _control.update(dt, controller_enabled,
 					   _vehicle_control_mode.flag_control_position_enabled);
@@ -863,7 +982,10 @@ void MulticopterPositionControl::Run()
 
 	// Publish attitude setpoint output
 	vehicle_attitude_setpoint_s attitude_setpoint{};
-	_control.getAttitudeSetpoint(attitude_setpoint, _vehicle_control_mode.flag_control_position_enabled, manual_setpoint);
+	// A delayed/mismatched control flag must not reinterpret Position sticks as
+	// attitude commands. An actual change to Altitude retains the legacy tilt.
+	bool level_attitude = _manual_position_mode || _offboard_mode || _vehicle_control_mode.flag_control_position_enabled;
+	_control.getAttitudeSetpoint(attitude_setpoint, level_attitude, manual_setpoint);
 	attitude_setpoint.timestamp = hrt_absolute_time();
 
 
@@ -922,6 +1044,12 @@ int MulticopterPositionControl::custom_command(int argc, char *argv[])
 int MulticopterPositionControl::print_status()
 {
 	PX4_INFO("Running");
+	PX4_INFO("Offboard DDS position: %s, ready: %s, accepted: %s, rejected: %" PRIu32,
+		 palletrone::resultName(_offboard_reference.result()),
+		 _offboard_reference.ready() ? "true" : "false", _offboard_reference.accepted() ? "true" : "false",
+		 _offboard_reference.rejected());
+	PX4_INFO("Offboard heartbeat timestamp: %" PRIu64 ", accepted goal timestamp: %" PRIu64,
+		 _offboard_control_mode.timestamp, _offboard_reference.goalTimestamp());
 	PX4_INFO("nav_state: %" PRIu8 ", source_id: %" PRIu8 ", auto_takeoff: %s, auto_land: %s, mode_changed: %s",
 		 _vehicle_status.nav_state,
 		 _vehicle_control_mode.source_id,

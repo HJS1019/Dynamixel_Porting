@@ -154,6 +154,17 @@ public:
 	void setInputSetpoint(const matrix::Vector4f &pose_setpoint);
 	void setVelocityFeedforward(const matrix::Vector4f &vel_ff);
 
+	// Only the Palletrone manual Position path uses velocity-only braking.
+	// Keep the velocity PID (including its integral) active on both axes.
+	void setManualPositionMode(bool enabled, bool brake_xy, bool brake_z)
+	{
+		if (enabled != _manual_position) { _manual_velocity_initialized = false; }
+		_manual_position = enabled;
+		_brake_xy = enabled && brake_xy;
+		_brake_z = enabled && brake_z;
+	}
+	void setManualAccelerationLimits(float xy, float up, float down) { _manual_acceleration = {xy, up, down}; }
+
 	/**
 	 * Apply P-position and PID-velocity controller that updates the member
 	 * thrust, yaw- and yawspeed-setpoints.
@@ -236,6 +247,12 @@ private:
 	float _hover_thrust{}; ///< Thrust [HOVER_THRUST_MIN, HOVER_THRUST_MAX] with which the vehicle hovers not accelerating down or up with level orientation
 	bool _decouple_horizontal_and_vertical_acceleration{true}; ///< Ignore vertical acceleration setpoint to remove its effect on the tilt setpoint
 	bool _armed_sign{false}; // custom
+	bool _manual_position{false};
+	bool _brake_xy{false};
+	bool _brake_z{false};
+	bool _manual_velocity_initialized{false};
+	matrix::Vector3f _manual_velocity_previous{};
+	matrix::Vector3f _manual_acceleration{15.f, 15.f, 15.f}; // XY magnitude, up, down [m/s^2]
 	// States
 	matrix::Vector3f _pos{}; /**< current position */
 	matrix::Vector3f _vel{}; /**< current velocity */

@@ -542,7 +542,11 @@ void Failsafe::checkStateAndMode(const hrt_abstime &time_us, const State &state,
 	Action mode_fallback_action = checkModeFallback(status_flags, state.user_intended_mode);
 	_last_state_mode_fallback = checkFailsafe(_caller_id_mode_fallback, _last_state_mode_fallback,
 				    mode_fallback_action != Action::None,
-				    ActionOptions(mode_fallback_action).allowUserTakeover(UserTakeoverAllowed::Always).cannotBeDeferred());
+				    ActionOptions(mode_fallback_action).allowUserTakeover(UserTakeoverAllowed::Always).cannotBeDeferred()
+				    // A recovered link must not automatically select Offboard again.
+				    // Keep the existing loss action until an explicit mode request or disarm.
+				    .clearOn(state.user_intended_mode == vehicle_status_s::NAVIGATION_STATE_OFFBOARD
+					     ? ClearCondition::OnModeChangeOrDisarm : ClearCondition::WhenConditionClears));
 }
 
 void Failsafe::updateArmingState(const hrt_abstime &time_us, bool armed, const failsafe_flags_s &status_flags)

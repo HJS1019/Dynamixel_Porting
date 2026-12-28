@@ -118,6 +118,10 @@ publications:
 
   - topic: /fmu/out/l1_adaptive_status
     type: px4_msgs::msg::L1AdaptiveStatus
+  # GCS output; battery/status/global/GPS outputs are already listed above.
+  - topic: /fmu/out/actuator_armed
+    type: px4_msgs::msg::ActuatorArmed
+
 
 # Create uORB::Publication
 subscriptions:
@@ -161,6 +165,12 @@ subscriptions:
 
   - topic: /fmu/in/offboard_control_mode
     type: px4_msgs::msg::OffboardControlMode
+    strict_timestamp: true
+
+  - topic: /fmu/in/trajectory_setpoint
+    type: px4_msgs::msg::TrajectorySetpoint
+    orb_topic: offboard_trajectory_setpoint
+    strict_timestamp: true
 
   - topic: /fmu/in/onboard_computer_status
     type: px4_msgs::msg::OnboardComputerStatus

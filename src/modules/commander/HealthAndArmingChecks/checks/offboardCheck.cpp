@@ -32,6 +32,7 @@
  ****************************************************************************/
 
 #include "offboardCheck.hpp"
+#include <lib/palletrone/OffboardPositionPolicy.hpp>
 
 using namespace time_literals;
 
@@ -43,12 +44,12 @@ void OffboardChecks::checkAndReport(const Context &context, Report &reporter)
 
 	if (_offboard_control_mode_sub.copy(&offboard_control_mode)) {
 
-		bool data_is_recent = hrt_absolute_time() < offboard_control_mode.timestamp
-				      + static_cast<hrt_abstime>(_param_com_of_loss_t.get() * 1_s);
+		const bool data_is_recent = palletrone::recent(offboard_control_mode.timestamp, hrt_absolute_time(),
+					   static_cast<hrt_abstime>(_param_com_of_loss_t.get() * 1_s));
 
-		bool offboard_available = (offboard_control_mode.position || offboard_control_mode.velocity
-					   || offboard_control_mode.acceleration || offboard_control_mode.attitude || offboard_control_mode.body_rate
-					   || offboard_control_mode.thrust_and_torque || offboard_control_mode.direct_actuator) && data_is_recent;
+		// Palletrone implements position-only Offboard. Unsupported modes must
+		// fail the existing mode requirement, not enter with missing XY control.
+		bool offboard_available = palletrone::positionMode(offboard_control_mode) && data_is_recent;
 
 		if (offboard_control_mode.position && reporter.failsafeFlags().local_position_invalid) {
 			offboard_available = false;

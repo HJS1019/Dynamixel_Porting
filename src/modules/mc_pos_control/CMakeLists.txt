@@ -42,6 +42,8 @@ px4_add_module(
 	SRCS
 		MulticopterPositionControl.cpp
 		MulticopterPositionControl.hpp
+		ManualPositionReference.hpp
+		OffboardPositionReference.hpp
 	DEPENDS
 		GotoControl
 		PositionControl
