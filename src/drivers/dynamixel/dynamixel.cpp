@@ -614,6 +614,17 @@ int Dynamixel::serialRead(uint8_t *buf, int len, hrt_abstime deadline)
 		px4_usleep(100);
 	}
 
+	// [진단] 회선에서 실제로 들어온 raw 바이트를 그대로 적어둔다.
+	//   여기는 모든 수신 경로(헤더 동기화/본문/CRC)가 거쳐가는 단일 지점이라
+	//   이 한 곳만 잡으면 트랜잭션 전체의 수신 바이트가 모인다.
+	if (total > 0) {
+		_rx_byte_count += static_cast<uint32_t>(total);
+
+		for (int i = 0; i < total && _rx_capture_len < RX_CAPTURE_MAX; ++i) {
+			_rx_capture[_rx_capture_len++] = buf[i];
+		}
+	}
+
 	return total;
 }
 
@@ -629,6 +640,10 @@ bool Dynamixel::flushInput()
 	if (r != 0) {
 		PX4_DEBUG("flushInput: tcflush 실패 r=%d errno=%d - 무시하고 진행", r, errno);
 	}
+
+	// [진단] flushInput 은 모든 송신 직전에 불린다 =  새 트랜잭션의 시작점.
+	//        여기서 수신 캡처를 비워야 status 가 '마지막 1회'를 보여준다.
+	_rx_capture_len = 0;
 
 	return true;   // ★ tcflush 실패해도 통신은 계속 진행
 }
@@ -733,6 +748,14 @@ int Dynamixel::txPacket(uint8_t *packet)
 
 	if (drain_result != 0) {
 		return -1;
+	}
+
+	// [진단] 보낸 바이트를 적어둔다. 수신 캡처와 비교하면
+	//        돌아온 게 '우리 에코'인지 '서보 응답'인지 바로 보인다.
+	_tx_capture_len = 0;
+
+	for (uint32_t i = 0; i < total_len && _tx_capture_len < TX_CAPTURE_MAX; ++i) {
+		_tx_capture[_tx_capture_len++] = packet[i];
 	}
 
 	++_tx_packet_count;
@@ -1440,6 +1463,38 @@ int Dynamixel::print_status()
 		 " crc=%" PRIu32 " device_error=%" PRIu32,
 		 _tx_packet_count, _rx_status_count, _timeout_count,
 		 _rx_crc_error_count, _rx_device_error_count);
+
+	// ---- [진단] 마지막 트랜잭션 raw 덤프 ----
+	{
+		static const char kHex[] = "0123456789ABCDEF";
+		char line[RX_CAPTURE_MAX * 3 + 1] {};
+
+		for (unsigned i = 0; i < _tx_capture_len; ++i) {
+			line[i * 3]     = kHex[(_tx_capture[i] >> 4) & 0x0F];
+			line[i * 3 + 1] = kHex[_tx_capture[i] & 0x0F];
+			line[i * 3 + 2] = ' ';
+		}
+
+		line[_tx_capture_len * 3] = '\0';
+		PX4_INFO("last TX (%u B): %s", static_cast<unsigned>(_tx_capture_len), line);
+
+		for (unsigned i = 0; i < _rx_capture_len; ++i) {
+			line[i * 3]     = kHex[(_rx_capture[i] >> 4) & 0x0F];
+			line[i * 3 + 1] = kHex[_rx_capture[i] & 0x0F];
+			line[i * 3 + 2] = ' ';
+		}
+
+		line[_rx_capture_len * 3] = '\0';
+
+		if (_rx_capture_len == 0) {
+			PX4_INFO("last RX (0 B): <침묵 - 한 바이트도 안 들어옴>");
+
+		} else {
+			PX4_INFO("last RX (%u B): %s", static_cast<unsigned>(_rx_capture_len), line);
+		}
+
+		PX4_INFO("rx bytes total=%" PRIu32, _rx_byte_count);
+	}
 
 	for (unsigned i = 0; i < _active_servo_count; ++i) {
 		PX4_INFO("servo %u id=%u connected=%s zero=%" PRId32 " dir=%" PRId32
