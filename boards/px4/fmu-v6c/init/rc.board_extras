@@ -14,10 +14,12 @@
 #   - 1 Mbit/s, 서보 ID 1~4 (4개)
 #   - auto 모드: 드라이버가 스스로 토크를 켜고 중립(DXL_Sn_ZERO, 기본 2048)에 고정한 뒤
 #                ControlAllocator 가 내는 servo_command 를 따라간다.
-#   - 배선 모드: 현재 임시 레벨시프터 회로(TXB0104) 때문에 single-pushpull.
-#                정식 회로(BSS138 등 오픈드레인 호환)로 바꾸면 '-w single' 로 변경할 것.
+#   - 배선 모드: single (오픈드레인 + 풀업).
+#                레벨시프터가 BSS138 (HV-HV2 사이 1k 풀업 추가) 이므로 반드시 single 을 쓴다.
+#                BSS138 에 single-pushpull 을 쓰면 Pixhawk 와 서보가 같은 선을
+#                서로 반대로 구동해 충돌할 수 있다. (예전 TXB0104 임시 회로만 single-pushpull)
 #
 if param compare -s DXL_EN 1
 then
-	dynamixel start -d /dev/ttyS1 -b 1000000 -m auto -w single-pushpull -i 1 -n 4
+	dynamixel start -d /dev/ttyS1 -b 1000000 -m auto -w single -i 1 -n 4
 fi
